@@ -1,0 +1,6 @@
+{
+  "name": "Bopha Kitchen",
+  "description": "Modern Khmer kitchen and cafe in Phnom Penh with a bilingual Khmer/English online menu, localStorage cart, Telegram order checkout, and Gemini menu assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

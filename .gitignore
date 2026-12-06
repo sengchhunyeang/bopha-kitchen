@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+coverage/
+.vercel/
+
+# Secrets (never commit real keys)
+.env
+.env.local
+.env.*
+!.env.example
+
+# Admin panel data (data/, uploads/) IS committed so `git push` publishes menu edits.
+*.tmp
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+*.log
+
+# AI Studio temp files
+.aistudio/

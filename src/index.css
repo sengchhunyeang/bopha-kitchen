@@ -1,0 +1,42 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: "Fraunces", "Noto Serif Khmer", Georgia, serif;
+    --font-sans: "Plus Jakarta Sans", "Noto Serif Khmer", system-ui, -apple-system, sans-serif;
+    --font-khmer: "Noto Serif Khmer", serif;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  h1, h2, .font-display {
+    font-family: var(--font-display);
+  }
+
+  [lang="km"],
+  .font-khmer {
+    font-family: "Noto Serif Khmer", "Plus Jakarta Sans", serif;
+  }
+
+  [lang="km"] h1,
+  [lang="km"] h2,
+  [lang="km"] .font-display {
+    font-family: "Noto Serif Khmer", "Fraunces", serif;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
