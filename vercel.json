@@ -18,9 +18,10 @@
       "destination": "/index.html"
     }
   ],
-  "functions": {
-    "api/index.ts": {
-      "includeFiles": "{data,uploads,src/data}/**"
+  "crons": [
+    {
+      "path": "/api/cron/daily-report",
+      "schedule": "0 10 * * *"
     }
-  }
+  ]
 }

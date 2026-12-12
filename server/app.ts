@@ -1,55 +1,73 @@
 import "dotenv/config";
 import express from "express";
-import fs from "fs";
-import path from "path";
-import { fileURLToPath } from "url";
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import crypto from "crypto";
+import {
+  clearStoredSiteData,
+  isSafeUploadName,
+  readStoredSiteData,
+  clearAlertFlag,
+  deleteStock,
+  listStock,
+  StockError,
+  updateStock,
+  saveUpload,
+  signedUploadUrl,
+  storageSummary,
+  UPLOAD_DIR,
+  USE_BUCKET,
+  USE_DB,
+  writeStoredSiteData,
+} from "./storage.js";
+import {
+  buildAlertMessage,
+  buildSummaryMessage,
+  sendTelegram,
+  sendTelegramDocument,
+  telegramConfigured,
+} from "./telegram.js";
+import { buildStockWorkbook, type ReportItem } from "./report.js";
+import {
+  changeAdminPassword,
+  checkAdminPassword,
+  MIN_PASSWORD_LENGTH,
+  passwordSource,
+} from "./auth.js";
+import { getStockStatus, type AlertType } from "../src/utils/stock.js";
 import {
   MENU_ITEMS as DEFAULT_MENU_ITEMS,
   RESTAURANT_INFO as DEFAULT_RESTAURANT_INFO,
 } from "../src/data/menu.js";
 
-const __filename = fileURLToPath(import.meta.url);
-const ROOT_DIR = path.resolve(path.dirname(__filename), "..");
-
-// On Vercel the file system is read-only, so admin saves/uploads are disabled
-// there until a cloud storage backend is connected.
-const READ_ONLY_FS = Boolean(process.env.VERCEL);
+// On Vercel the file system is read-only: without Neon env vars, saving is off.
 const READ_ONLY_MESSAGE =
-  "Saving is not available on Vercel yet (read-only file system). Edit on your computer, or connect cloud storage. · មិនអាចរក្សាទុកនៅលើ Vercel បានទេ";
+  "Saving needs Neon env vars (DATABASE_URL, NEON_S3_*) on Vercel. · មិនអាចរក្សាទុកបានទេ ត្រូវភ្ជាប់ Neon";
+const canSaveData = () => USE_DB || !process.env.VERCEL;
+const canSaveUploads = () => USE_BUCKET || !process.env.VERCEL;
 
 // ---------------------------------------------------------------------------
-// Editable site data (Admin panel). Stored in data/site-data.json; falls back
-// to the defaults in src/data/menu.js until the admin saves for the first time.
+// Editable site data (Admin panel). Stored in Neon Postgres (see storage.ts);
+// falls back to the defaults in src/data/menu.js until the admin saves.
 // ---------------------------------------------------------------------------
-const DATA_DIR = path.resolve(ROOT_DIR, "data");
-const DATA_FILE = path.join(DATA_DIR, "site-data.json");
-const UPLOAD_DIR = path.resolve(ROOT_DIR, "uploads");
-
 type SiteData = {
   info: typeof DEFAULT_RESTAURANT_INFO;
   items: typeof DEFAULT_MENU_ITEMS;
 };
 
-function loadSiteData(): SiteData {
-  try {
-    if (fs.existsSync(DATA_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
-      if (parsed && typeof parsed.info === "object" && Array.isArray(parsed.items)) {
-        return parsed as SiteData;
-      }
-    }
-  } catch (err) {
-    console.error("Could not read site data, using defaults:", err);
-  }
+function defaultSiteData(): SiteData {
   return {
     info: structuredClone(DEFAULT_RESTAURANT_INFO),
     items: structuredClone(DEFAULT_MENU_ITEMS),
   };
 }
 
-let siteData: SiteData = loadSiteData();
+async function loadSiteData(): Promise<SiteData> {
+  const parsed = (await readStoredSiteData()) as SiteData | null;
+  if (parsed && typeof parsed.info === "object" && Array.isArray(parsed.items)) {
+    return parsed;
+  }
+  return defaultSiteData();
+}
 
 const CATEGORIES = ["food", "drinks", "desserts"];
 const SPICE_LEVELS = ["none", "mild", "medium", "hot"];
@@ -124,40 +142,42 @@ function sanitizeSiteData(body: unknown): SiteData {
   return { info, items: items as unknown as SiteData["items"] };
 }
 
-function saveSiteData(data: SiteData) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = DATA_FILE + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
-  fs.renameSync(tmp, DATA_FILE);
-  siteData = data;
-}
 
-function adminPassword(): string {
-  return (process.env.ADMIN_PASSWORD || "").trim();
-}
+// Simple brute-force guard: max 10 wrong passwords per IP per 10 minutes.
+const failedLogins = new Map<string, { count: number; until: number }>();
+const FAIL_LIMIT = 10;
+const FAIL_WINDOW_MS = 10 * 60 * 1000;
 
-function isAdmin(req: express.Request): boolean {
-  const expected = adminPassword();
-  const given = String(req.get("x-admin-password") || "");
-  if (!expected || !given) return false;
-  const a = crypto.createHash("sha256").update(given).digest();
-  const b = crypto.createHash("sha256").update(expected).digest();
-  return crypto.timingSafeEqual(a, b);
-}
-
-function requireAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
-  if (!adminPassword()) {
-    res.status(503).json({ error: "ADMIN_PASSWORD is not set on the server (.env)." });
+async function requireAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const ip = req.ip || "unknown";
+  const now = Date.now();
+  const f = failedLogins.get(ip);
+  if (f && f.until > now && f.count >= FAIL_LIMIT) {
+    res.status(429).json({ error: "Too many wrong passwords. Try again in 10 minutes." });
     return;
   }
-  if (!isAdmin(req)) {
-    res.status(401).json({ error: "Wrong admin password." });
+  try {
+    if ((await passwordSource()) === "none") {
+      res.status(503).json({ error: "ADMIN_PASSWORD is not set on the server (.env)." });
+      return;
+    }
+    if (!(await checkAdminPassword(String(req.get("x-admin-password") || "")))) {
+      const cur = f && f.until > now ? f : { count: 0, until: now + FAIL_WINDOW_MS };
+      cur.count++;
+      failedLogins.set(ip, cur);
+      res.status(401).json({ error: "Wrong admin password." });
+      return;
+    }
+  } catch (err) {
+    console.error("Admin auth check failed:", err);
+    res.status(503).json({ error: "Could not check the password. Please try again." });
     return;
   }
+  failedLogins.delete(ip);
   next();
 }
 
-function formatMenuContext(): string {
+function formatMenuContext(siteData: SiteData): string {
   const { info: RESTAURANT_INFO, items: MENU_ITEMS } = siteData;
   const rate = RESTAURANT_INFO.khrRate || 4100;
   const itemsText = MENU_ITEMS.map((item) => {
@@ -192,7 +212,7 @@ MENU ITEMS:
 ${itemsText}`;
 }
 
-function buildSystemInstruction(lang: string): string {
+function buildSystemInstruction(lang: string, siteData: SiteData): string {
   const RESTAURANT_INFO = siteData.info;
   return `You are the helpful menu assistant for ${RESTAURANT_INFO.name.en} (${RESTAURANT_INFO.name.km}) in Phnom Penh.
 STRICT GROUNDING RULES:
@@ -203,7 +223,7 @@ STRICT GROUNDING RULES:
 5. Reply in the same language as the customer's question (if they ask in Khmer, reply in natural Khmer; if they ask in English, reply in natural English; default language preference is "${lang === "km" ? "Khmer" : "English"}").
 6. Keep answers concise (2-5 short sentences or clean bullet points) so they read effortlessly on a phone screen.
 
-${formatMenuContext()}`;
+${formatMenuContext(siteData)}`;
 }
 
 /** Builds the Express app with all /api routes (used locally and on Vercel). */
@@ -215,8 +235,8 @@ export function createApp() {
     "/api/admin/upload",
     express.json({ limit: "9mb" }),
     requireAdmin,
-    (req, res) => {
-      if (READ_ONLY_FS) {
+    async (req, res) => {
+      if (!canSaveUploads()) {
         res.status(501).json({ error: READ_ONLY_MESSAGE });
         return;
       }
@@ -232,47 +252,353 @@ export function createApp() {
         res.status(413).json({ error: "Image is too large (max 6 MB)." });
         return;
       }
-      fs.mkdirSync(UPLOAD_DIR, { recursive: true });
       const file = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}.${ext}`;
-      fs.writeFileSync(path.join(UPLOAD_DIR, file), buf);
-      res.json({ url: `/uploads/${file}` });
+      try {
+        const url = await saveUpload(file, buf, `image/${ext === "jpg" ? "jpeg" : ext}`);
+        res.json({ url });
+      } catch (err) {
+        console.error("Upload failed:", err);
+        res.status(502).json({ error: "Could not store the image. Please try again." });
+      }
     }
   );
 
   app.use(express.json({ limit: "1mb" }));
-  app.use("/uploads", express.static(UPLOAD_DIR, { maxAge: "30d" }));
+  // Uploaded images: Neon bucket (private) → redirect to a presigned URL.
+  if (USE_BUCKET) {
+    app.get("/uploads/:name", async (req, res) => {
+      const name = req.params.name;
+      if (!isSafeUploadName(name)) {
+        res.status(400).end();
+        return;
+      }
+      try {
+        const url = await signedUploadUrl(name);
+        if (!url) {
+          res.status(404).end();
+          return;
+        }
+        res.set("Cache-Control", "private, max-age=600");
+        res.redirect(302, url);
+      } catch (err) {
+        console.error("Signed URL failed:", err);
+        res.status(502).end();
+      }
+    });
+  } else {
+    app.use("/uploads", express.static(UPLOAD_DIR, { maxAge: "30d" }));
+  }
 
-  app.get("/api/site-data", (_req, res) => {
+  app.get("/api/site-data", async (_req, res) => {
     res.set("Cache-Control", "no-store");
-    res.json(siteData);
+    try {
+      res.json(await loadSiteData());
+    } catch (err) {
+      console.error("Load site data failed:", err);
+      res.status(500).json({ error: "Could not load menu data." });
+    }
+  });
+
+  // Which storage backends are active (no secrets).
+  app.get("/api/health", (_req, res) => {
+    res.json({ ok: true, storage: storageSummary() });
   });
 
   app.post("/api/admin/login", requireAdmin, (_req, res) => {
     res.json({ ok: true });
   });
 
-  app.put("/api/admin/site-data", requireAdmin, (req, res) => {
-    if (READ_ONLY_FS) {
+  app.get("/api/admin/password", requireAdmin, async (_req, res) => {
+    res.json({ source: await passwordSource(), minLength: MIN_PASSWORD_LENGTH });
+  });
+
+  // Change the admin password. Body: { currentPassword, newPassword }
+  app.post("/api/admin/password", requireAdmin, async (req, res) => {
+    const { currentPassword, newPassword } = req.body ?? {};
+    if (typeof currentPassword !== "string" || typeof newPassword !== "string") {
+      res.status(400).json({ error: "currentPassword and newPassword are required." });
+      return;
+    }
+    if (!(await checkAdminPassword(currentPassword))) {
+      res.status(400).json({ error: "ពាក្យសម្ងាត់បច្ចុប្បន្នមិនត្រឹមត្រូវ · Current password is wrong." });
+      return;
+    }
+    if (newPassword.length < MIN_PASSWORD_LENGTH || newPassword.length > 200) {
+      res.status(400).json({
+        error: `ពាក្យសម្ងាត់ថ្មីត្រូវមានយ៉ាងតិច ${MIN_PASSWORD_LENGTH} តួ · New password must be at least ${MIN_PASSWORD_LENGTH} characters.`,
+      });
+      return;
+    }
+    if (newPassword === currentPassword) {
+      res.status(400).json({ error: "ពាក្យសម្ងាត់ថ្មីដូចចាស់ · New password is the same as the current one." });
+      return;
+    }
+    if (!canSaveData()) {
       res.status(501).json({ error: READ_ONLY_MESSAGE });
       return;
     }
     try {
-      const clean = sanitizeSiteData(req.body);
-      saveSiteData(clean);
-      res.json({ ok: true, data: clean });
+      await changeAdminPassword(newPassword);
+      res.json({ ok: true });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : "Invalid data." });
+      console.error("Change password failed:", err);
+      res.status(502).json({ error: "Could not save the new password. Please try again." });
     }
   });
 
-  app.post("/api/admin/reset", requireAdmin, (_req, res) => {
-    if (READ_ONLY_FS) {
+  app.put("/api/admin/site-data", requireAdmin, async (req, res) => {
+    if (!canSaveData()) {
       res.status(501).json({ error: READ_ONLY_MESSAGE });
       return;
     }
-    if (fs.existsSync(DATA_FILE)) fs.unlinkSync(DATA_FILE);
-    siteData = loadSiteData();
-    res.json({ ok: true, data: siteData });
+    let clean: SiteData;
+    try {
+      clean = sanitizeSiteData(req.body);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Invalid data." });
+      return;
+    }
+    try {
+      await writeStoredSiteData(clean);
+      res.json({ ok: true, data: clean });
+    } catch (err) {
+      console.error("Save site data failed:", err);
+      res.status(502).json({ error: "Could not save to the database. Please try again." });
+    }
+  });
+
+  app.post("/api/admin/reset", requireAdmin, async (_req, res) => {
+    if (!canSaveData()) {
+      res.status(501).json({ error: READ_ONLY_MESSAGE });
+      return;
+    }
+    try {
+      await clearStoredSiteData();
+      res.json({ ok: true, data: defaultSiteData() });
+    } catch (err) {
+      console.error("Reset failed:", err);
+      res.status(502).json({ error: "Could not reset the database. Please try again." });
+    }
+  });
+
+  /* ---------------------------------------------------------------- Stock */
+
+  const MAX_STOCK = 1_000_000;
+  const isCount = (v: unknown) => typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= MAX_STOCK;
+  const isDelta = (v: unknown) =>
+    typeof v === "number" && Number.isInteger(v) && Math.abs(v) <= MAX_STOCK;
+
+  async function itemName(itemId: string): Promise<string | null> {
+    const data = await loadSiteData();
+    const item = (data.items as Array<{ id: string; name: { en: string; km: string } }>).find(
+      (it) => it.id === itemId
+    );
+    return item ? item.name.km || item.name.en : null;
+  }
+
+  app.get("/api/admin/stock", requireAdmin, async (_req, res) => {
+    try {
+      res.set("Cache-Control", "no-store");
+      res.json({ telegram: { configured: telegramConfigured() }, stock: await listStock() });
+    } catch (err) {
+      console.error("List stock failed:", err);
+      res.status(502).json({ error: "Could not load stock." });
+    }
+  });
+
+  // Manual edit / Quick Add / −1 sold. Body: { remaining? , delta? , threshold? }
+  app.post("/api/admin/stock/:itemId", requireAdmin, async (req, res) => {
+    const itemId = String(req.params.itemId);
+    const { remaining, delta, threshold } = req.body ?? {};
+    if (remaining === undefined && delta === undefined && threshold === undefined) {
+      res.status(400).json({ error: "Send remaining, delta or threshold." });
+      return;
+    }
+    if (remaining !== undefined && !isCount(remaining)) {
+      res.status(400).json({ error: "remaining must be a whole number ≥ 0." });
+      return;
+    }
+    if (threshold !== undefined && !isCount(threshold)) {
+      res.status(400).json({ error: "threshold must be a whole number ≥ 0." });
+      return;
+    }
+    if (delta !== undefined && !isDelta(delta)) {
+      res.status(400).json({ error: "delta must be a whole number." });
+      return;
+    }
+    const name = await itemName(itemId).catch(() => null);
+    if (!name) {
+      res.status(404).json({ error: "Unknown menu item." });
+      return;
+    }
+
+    let result: Awaited<ReturnType<typeof updateStock>>;
+    try {
+      result = await updateStock(itemId, { remaining, delta, threshold });
+    } catch (err) {
+      if (err instanceof StockError) {
+        res.status(400).json({ error: err.message });
+        return;
+      }
+      console.error("Update stock failed:", err);
+      res.status(502).json({ error: "Could not save stock." });
+      return;
+    }
+
+    // The stock change is already saved. Telegram runs after and never undoes it.
+    let alert: { type: AlertType; ok: boolean; error?: string } | null = null;
+    if (result.alert) {
+      const sent = await sendTelegram(
+        buildAlertMessage(result.alert, {
+          name,
+          remaining: result.after.remaining,
+          threshold: result.after.threshold,
+        })
+      );
+      alert = sent.ok
+        ? { type: result.alert, ok: true }
+        : { type: result.alert, ok: false, error: sent.error };
+      if (!sent.ok) {
+        // Let the next change try again instead of losing the alert.
+        await clearAlertFlag(itemId, result.alert).catch((e) =>
+          console.error("clearAlertFlag failed:", e)
+        );
+        if (result.alert === "out") result.after.outAlertSent = false;
+        else result.after.lowAlertSent = false;
+      }
+    }
+    res.json({ stock: result.after, alert });
+  });
+
+  app.delete("/api/admin/stock/:itemId", requireAdmin, async (req, res) => {
+    try {
+      await deleteStock(String(req.params.itemId));
+      res.json({ ok: true });
+    } catch (err) {
+      console.error("Delete stock failed:", err);
+      res.status(502).json({ error: "Could not stop tracking this product." });
+    }
+  });
+
+  // Sends one Telegram message. Body: { type: "low" | "out" | "test", name?, remaining?, threshold? }
+  app.post("/api/notify", requireAdmin, async (req, res) => {
+    const { type, name, remaining, threshold } = req.body ?? {};
+    let text: string;
+    if (type === "test") {
+      text = `✅ <b>សាកល្បង Telegram Bot</b>
+ការជូនដំណឹងស្តុកដំណើរការហើយ។
+🕒 ${new Intl.DateTimeFormat(
+        "en-GB",
+        { timeZone: "Asia/Phnom_Penh", dateStyle: "short", timeStyle: "short" }
+      ).format(new Date())}`;
+    } else if (type === "low" || type === "out") {
+      if (typeof name !== "string" || !name.trim() || name.length > 200) {
+        res.status(400).json({ error: "name must be a non-empty string." });
+        return;
+      }
+      if (!isCount(remaining) || !isCount(threshold)) {
+        res.status(400).json({ error: "remaining and threshold must be whole numbers ≥ 0." });
+        return;
+      }
+      text = buildAlertMessage(type, { name: name.trim(), remaining, threshold });
+    } else {
+      res.status(400).json({ error: 'type must be "low", "out" or "test".' });
+      return;
+    }
+    const sent = await sendTelegram(text);
+    res.status(sent.ok ? 200 : 502).json(sent);
+  });
+
+  // 📋 Daily summary: every Low / Out-of-stock product in one message.
+  async function sendStockSummary() {
+    const [rows, data] = await Promise.all([listStock(), loadSiteData()]);
+    const names = new Map(
+      (data.items as Array<{ id: string; name: { en: string; km: string } }>).map((it) => [
+        it.id,
+        it.name.km || it.name.en,
+      ])
+    );
+    const list = rows
+      .filter((r) => names.has(r.itemId))
+      .map((r) => ({ ...r, name: names.get(r.itemId)!, status: getStockStatus(r) }))
+      .filter((r): r is typeof r & { status: "low" | "out" } => r.status !== "ok")
+      .sort((a, b) => a.remaining - b.remaining);
+    const sent = await sendTelegram(buildSummaryMessage(list, new Date(), rows.length));
+    return { ...sent, count: list.length, tracked: rows.length };
+  }
+
+  app.post("/api/admin/stock-summary", requireAdmin, async (_req, res) => {
+    try {
+      const r = await sendStockSummary();
+      res.status(r.ok ? 200 : 502).json(r);
+    } catch (err) {
+      console.error("Stock summary failed:", err);
+      res.status(502).json({ ok: false, error: "Could not build the summary." });
+    }
+  });
+
+  // 📊 Excel stock report (.xlsx): built from the menu + stock table.
+  async function buildExcelReport() {
+    const [rows, data] = await Promise.all([listStock(), loadSiteData()]);
+    const info = data.info as { name: { en: string } };
+    return buildStockWorkbook(info.name.en || "Bopha Kitchen", data.items as ReportItem[], rows);
+  }
+
+  async function sendExcelReport() {
+    const { buffer, filename, caption } = await buildExcelReport();
+    const sent = await sendTelegramDocument(buffer, filename, caption);
+    return { ...sent, filename, bytes: buffer.length };
+  }
+
+  // Send the Excel report to Telegram now (admin button).
+  app.post("/api/admin/stock-report", requireAdmin, async (_req, res) => {
+    try {
+      const r = await sendExcelReport();
+      res.status(r.ok ? 200 : 502).json(r);
+    } catch (err) {
+      console.error("Excel report failed:", err);
+      res.status(502).json({ ok: false, error: "Could not build the Excel report." });
+    }
+  });
+
+  // Download the same Excel file in the browser (admin button).
+  app.get("/api/admin/stock-report.xlsx", requireAdmin, async (_req, res) => {
+    try {
+      const { buffer, filename } = await buildExcelReport();
+      res.set({
+        "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "Content-Disposition": `attachment; filename="${filename}"`,
+        "Cache-Control": "no-store",
+      });
+      res.send(buffer);
+    } catch (err) {
+      console.error("Excel download failed:", err);
+      res.status(502).json({ error: "Could not build the Excel report." });
+    }
+  });
+
+  // Automatic daily report at 17:00 Phnom Penh, called by Vercel Cron (see
+  // vercel.json "crons"). Vercel sends "Authorization: Bearer <CRON_SECRET>".
+  app.get("/api/cron/daily-report", async (req, res) => {
+    const secret = (process.env.CRON_SECRET || "").trim();
+    const given = String(req.get("authorization") || "");
+    const expected = `Bearer ${secret}`;
+    const ok =
+      secret.length > 0 &&
+      given.length === expected.length &&
+      crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+    if (!ok) {
+      res.status(401).json({ error: "Unauthorized" });
+      return;
+    }
+    try {
+      const r = await sendExcelReport();
+      console.log("[cron] daily Excel report:", JSON.stringify(r));
+      res.status(r.ok ? 200 : 502).json(r);
+    } catch (err) {
+      console.error("[cron] daily report failed:", err);
+      res.status(500).json({ ok: false, error: "Daily report failed." });
+    }
   });
 
   app.post("/api/ask-menu", async (req, res) => {
@@ -328,7 +654,7 @@ export function createApp() {
         model: "gemini-4-hydrogen",
         contents,
         config: {
-          systemInstruction: buildSystemInstruction(lang),
+          systemInstruction: buildSystemInstruction(lang, await loadSiteData()),
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       });

@@ -7,6 +7,7 @@ import {
   ImageUp,
   Loader2,
   LogOut,
+  Package,
   Plus,
   RotateCcw,
   Save,
@@ -17,29 +18,14 @@ import {
 import { getCurrentSiteData, applySiteData, type SiteData } from "../data/siteData";
 import { formatKhr, formatUsd, getItemKhr, type MenuItem } from "../utils/order";
 import { DishVisual } from "./DishVisual";
+import { StockManager } from "./StockManager";
+import { api } from "../utils/adminApi";
+import { ChangePasswordCard } from "./ChangePasswordCard";
 
 const PW_KEY = "bopha_admin_pw";
 
-type Tab = "menu" | "info";
+type Tab = "menu" | "stock" | "info";
 type Toast = { kind: "ok" | "error"; text: string } | null;
-
-async function api<T>(
-  path: string,
-  password: string,
-  init: RequestInit = {}
-): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      "x-admin-password": password,
-      ...(init.headers || {}),
-    },
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body?.error || `Request failed (${res.status})`);
-  return body as T;
-}
 
 /* ----------------------------------------------------------------------------
  * Small form building blocks
@@ -771,6 +757,7 @@ export function AdminPanel() {
           {(
             [
               ["menu", "មុខម្ហូប និងតម្លៃ", UtensilsCrossed],
+              ["stock", "ស្តុក", Package],
               ["info", "ព័ត៌មានហាង", Store],
             ] as const
           ).map(([key, label, Icon]) => (
@@ -902,6 +889,8 @@ export function AdminPanel() {
               </div>
             )}
           </div>
+        ) : tab === "stock" ? (
+          <StockManager items={saved.items} password={password} onToast={setToast} />
         ) : (
           <div className="max-w-3xl">
             <InfoEditor
@@ -910,6 +899,16 @@ export function AdminPanel() {
               password={password}
               onError={showError}
             />
+            <div className="mt-4">
+              <ChangePasswordCard
+                password={password}
+                onChanged={(pw) => {
+                  sessionStorage.setItem(PW_KEY, pw);
+                  setPassword(pw);
+                }}
+                onToast={setToast}
+              />
+            </div>
             <div className="mt-8 pt-6 border-t border-[#E3E7E2] flex items-center justify-between gap-3 flex-wrap">
               <p className="text-xs text-[#6B776F]">
                 ស្តារមុខម្ហូប និងព័ត៌មានទាំងអស់ទៅជាទិន្នន័យដើម (src/data/menu.js)
