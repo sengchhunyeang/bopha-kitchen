@@ -12,9 +12,10 @@
     "lint": "tsc --noEmit",
     "db:migrate": "tsx scripts/db-migrate.ts",
     "neon:import": "tsx scripts/import-local-to-neon.ts",
-    "test": "tsx --test src/utils/*.test.ts",
+    "test": "tsx --test src/utils/*.test.ts server/*.test.ts",
     "seed:sample": "tsx scripts/seed-sample.ts",
-    "admin:reset-password": "tsx scripts/reset-admin-password.ts"
+    "admin:reset-password": "tsx scripts/reset-admin-password.ts",
+    "db:restore": "tsx scripts/restore-backup.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1185.0",

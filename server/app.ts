@@ -27,6 +27,7 @@ import {
   telegramConfigured,
 } from "./telegram.js";
 import { buildStockWorkbook, type ReportItem } from "./report.js";
+import { createBackup } from "./backup.js";
 import {
   changeAdminPassword,
   checkAdminPassword,
@@ -591,13 +592,50 @@ export function createApp() {
       res.status(401).json({ error: "Unauthorized" });
       return;
     }
+    // Report and backup run independently: one failing never skips the other.
+    const [report, backup] = await Promise.all([
+      sendExcelReport().catch((err) => {
+        console.error("[cron] daily report failed:", err);
+        return { ok: false as const, error: "Daily report failed." };
+      }),
+      sendBackup().catch((err) => {
+        console.error("[cron] daily backup failed:", err);
+        return { ok: false as const, error: "Daily backup failed." };
+      }),
+    ]);
+    console.log("[cron] daily report:", JSON.stringify(report), "backup:", JSON.stringify(backup));
+    res.status(report.ok && backup.ok ? 200 : 502).json({ ok: report.ok && backup.ok, report, backup });
+  });
+
+  // 💾 Database backup (.json.gz) → Telegram group. Also part of the daily cron.
+  async function sendBackup() {
+    const { buffer, filename, caption } = await createBackup();
+    const sent = await sendTelegramDocument(buffer, filename, caption, "application/gzip");
+    return { ...sent, filename, bytes: buffer.length };
+  }
+
+  app.post("/api/admin/backup", requireAdmin, async (_req, res) => {
     try {
-      const r = await sendExcelReport();
-      console.log("[cron] daily Excel report:", JSON.stringify(r));
+      const r = await sendBackup();
       res.status(r.ok ? 200 : 502).json(r);
     } catch (err) {
-      console.error("[cron] daily report failed:", err);
-      res.status(500).json({ ok: false, error: "Daily report failed." });
+      console.error("Backup failed:", err);
+      res.status(502).json({ ok: false, error: err instanceof Error ? err.message : "Backup failed." });
+    }
+  });
+
+  app.get("/api/admin/backup.json.gz", requireAdmin, async (_req, res) => {
+    try {
+      const { buffer, filename } = await createBackup();
+      res.set({
+        "Content-Type": "application/gzip",
+        "Content-Disposition": `attachment; filename="${filename}"`,
+        "Cache-Control": "no-store",
+      });
+      res.send(buffer);
+    } catch (err) {
+      console.error("Backup download failed:", err);
+      res.status(502).json({ error: err instanceof Error ? err.message : "Backup failed." });
     }
   });
 

@@ -99,6 +99,26 @@ API (admin password in `x-admin-password` header): `GET /api/admin/stock`,
 `POST /api/notify` `{ type: "low"|"out"|"test", name, remaining, threshold }`,
 `POST /api/admin/stock-summary`, `POST /api/admin/stock-report` (Excel to Telegram), `GET /api/admin/stock-report.xlsx` (download).
 
+### Database backup to Telegram
+
+Every day at 17:00 (same cron as the Excel report) the bot also sends
+`bopha-kitchen-backup-YYYY-MM-DD-HHMM.json.gz` to the group: all rows of
+`site_data` (menu + restaurant info) and `stock`. Admin → Stock →
+**💾 Backup ទៅ Telegram** sends one now.
+
+Not in the backup: the admin password hash (never posted to a chat) and
+uploaded images (they live in the Neon bucket).
+
+Restore a file downloaded from Telegram:
+
+```bash
+npm run db:restore -- path/to/bopha-kitchen-backup-....json.gz        # dry run: shows contents + target
+npm run db:restore -- path/to/bopha-kitchen-backup-....json.gz --yes  # replaces menu/info + stock
+```
+
+It writes to the `DATABASE_URL` in `.env`. Restore into a Neon dev branch first
+and check the site before restoring production.
+
 ## Backend: Neon
 
 `neon.ts` declares the Neon services (Postgres + private bucket `uploads`).

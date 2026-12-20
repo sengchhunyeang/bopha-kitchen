@@ -84,7 +84,7 @@ export function StockManager({
   const [rows, setRows] = useState<Record<string, StockRow>>({});
   const [loading, setLoading] = useState(true);
   const [telegramReady, setTelegramReady] = useState<boolean | null>(null);
-  const [busy, setBusy] = useState<"test" | "summary" | "excel" | "download" | null>(null);
+  const [busy, setBusy] = useState<"test" | "summary" | "excel" | "download" | "backup" | null>(null);
   const seq = useRef<Record<string, number>>({});
 
   useEffect(() => {
@@ -175,6 +175,19 @@ export function StockManager({
     }
   }
 
+  async function sendBackup() {
+    setBusy("backup");
+    try {
+      const r = await api<{ filename: string }>("/api/admin/backup", password, { method: "POST" });
+      onToast({ kind: "ok", text: `💾 បានផ្ញើ backup ${r.filename} ទៅ Telegram` });
+    } catch (e) {
+      console.error("Telegram backup failed:", e);
+      onToast({ kind: "error", text: e instanceof Error ? e.message : "Backup failed" });
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function downloadExcel() {
     setBusy("download");
     try {
@@ -229,7 +242,7 @@ export function StockManager({
             {telegramReady === null
               ? "…"
               : telegramReady
-                ? "✅ Bot បានភ្ជាប់ — ជូនដំណឹងពេលស្តុកជិតអស់ · Excel ស្វ័យប្រវត្តិរាល់ថ្ងៃ 5:00 ល្ងាច"
+                ? "✅ Bot បានភ្ជាប់ — ជូនដំណឹងពេលស្តុកជិតអស់ · Excel + Backup ស្វ័យប្រវត្តិរាល់ថ្ងៃ 5:00 ល្ងាច"
                 : "⚠️ មិនទាន់កំណត់ TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID នៅលើ server"}
           </p>
         </div>
@@ -274,6 +287,16 @@ export function StockManager({
           >
             {busy === "download" ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
             ទាញយក Excel
+          </button>
+          <button
+            type="button"
+            onClick={sendBackup}
+            disabled={busy !== null}
+            title="ផ្ញើ backup database (មុខម្ហូប + ស្តុក) ទៅ Telegram ឥឡូវនេះ (ផ្ញើស្វ័យប្រវត្តិរាល់ថ្ងៃ ម៉ោង 5:00 ល្ងាច)"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#D5DBD4] bg-white px-3 py-2 text-sm font-medium text-[#133A2C] hover:bg-[#F1F4F0] disabled:opacity-60"
+          >
+            {busy === "backup" ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+            💾 Backup ទៅ Telegram
           </button>
         </div>
       </section>

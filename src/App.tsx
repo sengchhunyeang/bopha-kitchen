@@ -13,6 +13,7 @@ import {
   type MenuItem,
 } from "./utils/order";
 import { Header, type ActivePage } from "./components/Header";
+import { applyDocumentSeo, getPageFromPathname, PAGE_PATHS } from "./utils/seo";
 import { HomeView } from "./components/HomeView";
 import { MenuView } from "./components/MenuView";
 import { ContactView } from "./components/ContactView";
@@ -37,8 +38,13 @@ function loadStoredCart(): CartEntry[] {
 }
 
 export default function App() {
-  const [lang, setLang] = useState<Language>("en");
-  const [activePage, setActivePage] = useState<ActivePage>("home");
+  const [lang, setLang] = useState<Language>(() => {
+    const param = new URLSearchParams(window.location.search).get("lang");
+    return param === "km" ? "km" : "en";
+  });
+  const [activePage, setActivePage] = useState<ActivePage>(() =>
+    getPageFromPathname(window.location.pathname)
+  );
   const [category, setCategory] = useState<CategoryId>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [cart, setCart] = useState<CartEntry[]>(loadStoredCart);
@@ -49,7 +55,16 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.lang = lang;
-  }, [lang]);
+    applyDocumentSeo(activePage, lang);
+  }, [activePage, lang]);
+
+  useEffect(() => {
+    function handlePopState() {
+      setActivePage(getPageFromPathname(window.location.pathname));
+    }
+    window.addEventListener("popstate", handlePopState);
+    return () => window.removeEventListener("popstate", handlePopState);
+  }, []);
 
   useEffect(() => {
     try {
@@ -75,6 +90,10 @@ export default function App() {
 
   function handleNavigate(page: ActivePage) {
     setActivePage(page);
+    const targetPath = PAGE_PATHS[page];
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({}, "", targetPath);
+    }
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
